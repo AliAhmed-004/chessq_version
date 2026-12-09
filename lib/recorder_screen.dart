@@ -261,7 +261,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
         child: Column(children: [
           Expanded(child: _preview()),
           _debugStrip(),
-          if (_showDetection) DetectionView(detection: _detection, used: _detectionUsed, game: _game),
+          if (_showDetection) DetectionStatus(detection: _detection, used: _detectionUsed, game: _game),
           _movesPanel(),
           Padding(
             padding: const EdgeInsets.all(8),
@@ -295,7 +295,15 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
         aspectRatio: frame.width / frame.height,
         child: Stack(fit: StackFit.expand, children: [
           CameraPreview(camera),
-          CustomPaint(painter: BoardOverlay(frameSize: frame, roi: _roi, corners: _corners)),
+          CustomPaint(
+            painter: BoardOverlay(
+              frameSize: frame,
+              roi: _roi,
+              corners: _corners,
+              reading: _showDetection ? _detection : null,
+              expected: _showDetection ? labelsFromFen(_game?.fen ?? startFen) : null,
+            ),
+          ),
         ]),
       ),
     );
