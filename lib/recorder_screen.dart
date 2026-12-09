@@ -32,6 +32,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
   // Recent worker and tracker times, for the debug strip
   final List<double> _workerMs = [];
   final List<double> _trackerMs = [];
+  final List<double> _convertMs = [];
   int _histories = 0;
   int _rotation = 90;
   final Stopwatch _clock = Stopwatch()..start();
@@ -45,7 +46,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
 
   Future<void> _init() async {
     try {
-      final model = await ChessModel.fromAsset(_modelAsset);
+      final model = await ChessModel.fromAsset(_modelAsset, threads: const int.fromEnvironment('CHESSCAM_THREADS', defaultValue: 4));
       _model = model;
       _recorder = ChessRecorder(
         detector: model,
@@ -57,6 +58,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
         onStats: (s) {
           _push(_workerMs, s.workerMs.fold(0.0, (a, b) => a + b));
           if (s.used) _push(_trackerMs, s.trackerMs);
+          _push(_convertMs, _model?.lastConvertMs ?? 0);
           _histories = s.histories;
         },
       );
@@ -223,7 +225,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
         [
           if (_frameSize != null) '${_frameSize!.width.toInt()}×${_frameSize!.height.toInt()}',
           _fps == null ? 'paused' : '${_fps!.toStringAsFixed(1)} fps',
-          'model ${_avg(_workerMs).toStringAsFixed(0)} ms',
+          'read ${_avg(_workerMs).toStringAsFixed(0)} ms (convert ${_avg(_convertMs).toStringAsFixed(0)})',
           'tracker ${_avg(_trackerMs).toStringAsFixed(1)} ms',
           'histories $_histories',
           if (looking) 'looking for the board…',
