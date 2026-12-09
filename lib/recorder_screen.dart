@@ -6,7 +6,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import 'package:path_provider/path_provider.dart';
+
 import 'board_overlay.dart';
+import 'detection_view.dart';
 
 const _modelAsset = 'assets/models/chesscam.tflite';
 
@@ -24,6 +27,14 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
   ChessRecorder? _recorder;
   String _status = 'Loading the model…';
   String? _error;
+  // Debug: what the model reads, and the game log
+  bool _showDetection = false;
+  Detection? _detection;
+  bool _detectionUsed = false;
+  bool _logging = true;
+  GameLog? _log;
+  Future<GameLog?>? _opening;
+  double _lastClock = 0;
   Game? _game;
   Roi? _roi;
   List<List<double>>? _corners;
@@ -50,7 +61,20 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
       _model = model;
       _recorder = ChessRecorder(
         detector: model,
-        onUpdate: (g) => setState(() => _game = g),
+        onUpdate: (g) {
+          _log?.game(g.moves, _lastClock);
+          setState(() => _game = g);
+        },
+        onDetect: (d, used, clock) {
+          _lastClock = clock;
+          _logFrame(d, used, clock);
+          if (_showDetection) {
+            setState(() {
+              _detection = d;
+              _detectionUsed = used;
+            });
+          }
+        },
         onFps: (fps) => setState(() => _fps = fps),
         onRoi: (roi) => setState(() => _roi = roi),
         onBoard: (corners) => setState(() => _corners = corners),
@@ -115,12 +139,59 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
 
   @override
   void dispose() {
+    _closeLog();
     WidgetsBinding.instance.removeObserver(this);
     WakelockPlus.disable();
     _camera?.dispose();
     _recorder?.dispose();
     _model?.close();
     super.dispose();
+  }
+
+  // Writes the read to this game's log, opening it on the first read
+  void _logFrame(Detection d, bool used, double clock) {
+    if (!_logging) return;
+    final log = _log;
+    if (log != null) {
+      log.frame(d, used, clock);
+      return;
+    }
+    _opening ??= () async {
+      final dir = await getExternalStorageDirectory() ?? await getApplicationDocumentsDirectory();
+      final stamp = DateTime.now().toIso8601String().replaceAll(':', '-').split('.').first;
+      final opened = await GameLog.create('${dir.path}/logs/game-$stamp.bin');
+      _log = opened;
+      return opened;
+    }();
+  }
+
+  Future<String?> _closeLog() async {
+    final opening = _opening;
+    _opening = null;
+    final log = _log ?? await opening;
+    _log = null;
+    if (log == null) return null;
+    await log.close();
+    return '${log.path} (${log.frames} reads)';
+  }
+
+  void _toggleDetection() {
+    setState(() {
+      _showDetection = !_showDetection;
+      _model?.keepInput = _showDetection;
+      if (!_showDetection) _detection = null;
+    });
+  }
+
+  Future<void> _toggleLogging() async {
+    final wasLogging = _logging;
+    setState(() => _logging = !_logging);
+    if (wasLogging) {
+      final saved = await _closeLog();
+      if (saved != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Log saved: $saved')));
+      }
+    }
   }
 
   void _toggle() {
@@ -139,6 +210,11 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
   }
 
   void _newGame() {
+    _closeLog().then((saved) {
+      if (saved != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Log saved: $saved')));
+      }
+    });
     _recorder?.reset();
     setState(() => _game = _recorder?.game);
   }
@@ -169,12 +245,23 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
     final recording = _recorder?.recording ?? false;
     return Scaffold(
       appBar: AppBar(title: const Text('Chess Analyzer'), actions: [
+        IconButton(
+          onPressed: _toggleDetection,
+          icon: Icon(_showDetection ? Icons.visibility : Icons.visibility_outlined),
+          tooltip: 'Show what the model reads',
+        ),
+        IconButton(
+          onPressed: _toggleLogging,
+          icon: Icon(_logging ? Icons.save : Icons.save_outlined, color: _logging ? Colors.redAccent : null),
+          tooltip: 'Log reads to a file',
+        ),
         IconButton(onPressed: _copyPgn, icon: const Icon(Icons.copy), tooltip: 'Copy PGN'),
       ]),
       body: SafeArea(
         child: Column(children: [
           Expanded(child: _preview()),
           _debugStrip(),
+          if (_showDetection) DetectionView(detection: _detection, used: _detectionUsed, game: _game),
           _movesPanel(),
           Padding(
             padding: const EdgeInsets.all(8),
