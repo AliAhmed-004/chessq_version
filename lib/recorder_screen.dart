@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:camera/camera.dart';
 import 'package:chesscam_recorder/chesscam_recorder.dart';
+import 'package:dartchess/dartchess.dart' show Side, Square;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
@@ -58,6 +59,9 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
   int _histories = 0;
   int _rotation = 90;
   final Stopwatch _clock = Stopwatch()..start();
+  // The squares not yet set up for a new game, and a move made out of turn, while there are any
+  List<int>? _setUpWrong;
+  ExtraTurn? _extraTurn;
 
   @override
   void initState() {
@@ -76,6 +80,13 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
         // The phone may stand at any side of the board
         upright: true,
         corrections: true,
+        waitForStart: true,
+        watchTurns: true,
+        onWaiting: (wrong) => setState(() => _setUpWrong = wrong),
+        onExtraTurn: (extra) {
+          if (extra != null) HapticFeedback.vibrate();
+          setState(() => _extraTurn = extra);
+        },
         onUpdate: (g) {
           _log?.game(g.moves, _lastClock);
           setState(() => _game = g);
@@ -376,6 +387,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
       ]),
       body: SafeArea(
         child: Column(children: [
+          if (recording) ?_notice(),
           Expanded(child: _preview()),
           _debugStrip(),
           if (_showDetection) DetectionStatus(detection: _detection, used: _detectionUsed, game: _game),
@@ -398,6 +410,31 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
           ),
         ]),
       ),
+    );
+  }
+
+  // What the player must do before the game goes on
+  Widget? _notice() {
+    final extra = _extraTurn, wrong = _setUpWrong;
+    final String text;
+    if (extra != null) {
+      final mover = extra.side == Side.white ? 'White' : 'Black';
+      final other = extra.side == Side.white ? 'Black' : 'White';
+      text = "$mover moved (${extra.san}), but it's $other's turn.\nPut the piece back, or make $other's move.";
+    } else if (wrong != null) {
+      final names = wrong.map((s) => Square(s).name).toList();
+      text = 'Set up the start position.\n'
+          '${names.length > 8 ? '${names.length} squares are not ready' : 'Check ${names.isEmpty ? 'that the board is still' : names.join(', ')}'}';
+    } else {
+      return null;
+    }
+    return Container(
+      width: double.infinity,
+      color: extra != null ? Colors.red.shade900 : Colors.blueGrey.shade800,
+      padding: const EdgeInsets.all(12),
+      child: Text(text,
+          textAlign: TextAlign.center,
+          style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
     );
   }
 
