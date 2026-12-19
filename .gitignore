@@ -49,3 +49,7 @@ app.*.map.json
 
 # The ChessCam model is downloaded by tool/fetch_model.sh (PolyForm Noncommercial licence), not committed
 /assets/models/*.tflite
+
+# Recordings of test games: images may show people
+*.images
+/logs/
