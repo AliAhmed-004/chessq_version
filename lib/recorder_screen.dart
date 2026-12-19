@@ -34,6 +34,17 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
   bool _logging = true;
   GameLog? _log;
   Future<GameLog?>? _opening;
+  // Debug: also save the images the model reads, for test games. On from the start in builds made with
+  // --dart-define=TEST_GAMES=true
+  bool _savingImages = const bool.fromEnvironment('TEST_GAMES');
+  ImageLog? _images;
+  // The back cameras, the one in use, and whether it is zoomed out to its widest (a phone may offer its ultra-wide
+  // lens as zoom below 1x, as a camera of its own, or not at all)
+  List<CameraDescription> _cameras = const [];
+  int _cameraIndex = 0;
+  bool _wide = true;
+  double _minZoom = 1;
+  bool _startingCamera = false;
   double _lastClock = 0;
   Game? _game;
   Roi? _roi;
@@ -59,8 +70,11 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
     try {
       final model = await ChessModel.fromAsset(_modelAsset, threads: const int.fromEnvironment('CHESSCAM_THREADS', defaultValue: 4));
       _model = model;
+      model.keepInput = _savingImages;
       _recorder = ChessRecorder(
         detector: model,
+        // The phone may stand at any side of the board
+        upright: true,
         onUpdate: (g) {
           _log?.game(g.moves, _lastClock);
           setState(() => _game = g);
@@ -98,18 +112,74 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
     if (list.length > 20) list.removeAt(0);
   }
 
+  bool get _hasWideZoom => _minZoom < 0.95;
+
   Future<void> _startCamera() async {
-    final cameras = await availableCameras();
-    final back = cameras.firstWhere((c) => c.lensDirection == CameraLensDirection.back, orElse: () => cameras.first);
-    final camera = CameraController(back, ResolutionPreset.high,
-        enableAudio: false, imageFormatGroup: ImageFormatGroup.yuv420);
-    await camera.initialize();
-    _rotation = uprightRotation(back, DeviceOrientation.portraitUp);
-    await camera.startImageStream(_onImage);
+    if (_startingCamera) return;
+    _startingCamera = true;
+    CameraController? camera;
+    try {
+      if (_cameras.isEmpty) {
+        final all = await availableCameras();
+        final backs = all.where((c) => c.lensDirection == CameraLensDirection.back).toList();
+        _cameras = backs.isEmpty ? all : backs;
+      }
+      final description = _cameras[_cameraIndex];
+      camera = CameraController(description, ResolutionPreset.high,
+          enableAudio: false, imageFormatGroup: ImageFormatGroup.yuv420);
+      await camera.initialize();
+      _minZoom = await camera.getMinZoomLevel();
+      if (_hasWideZoom) await camera.setZoomLevel(_wide ? _minZoom : 1);
+      _rotation = uprightRotation(description, DeviceOrientation.portraitUp);
+      await camera.startImageStream(_onImage);
+      if (!mounted) {
+        await camera.dispose();
+        return;
+      }
+      setState(() {
+        _camera = camera;
+        _status = 'Point the camera at the board, with all four corners in view, then press Start.';
+      });
+    } catch (e) {
+      await camera?.dispose();
+      if (mounted) setState(() => _status = 'The camera failed to start: $e');
+    } finally {
+      _startingCamera = false;
+    }
+  }
+
+  // Goes on to the next lens: from a camera's widest zoom to 1x, then to the next back camera. Only while paused, as
+  // the board has to be found again.
+  Future<void> _nextLens() async {
+    final camera = _camera;
+    if (camera == null || _startingCamera) return;
+    // The board moves in the frame, so it is looked for afresh
+    _recorder?.setRoi(null);
+    if (_hasWideZoom && _wide) {
+      setState(() {
+        _wide = false;
+        _corners = null;
+        _detection = null;
+      });
+      await camera.setZoomLevel(1);
+      return;
+    }
     setState(() {
-      _camera = camera;
-      _status = 'Point the camera at the board, with all four corners in view, then press Start.';
+      _wide = true;
+      _cameraIndex = (_cameraIndex + 1) % _cameras.length;
+      _camera = null;
+      _corners = null;
+      _detection = null;
+      _frameSize = null;
+      _status = 'Switching the camera…';
     });
+    await camera.dispose();
+    await _startCamera();
+  }
+
+  String get _lensName {
+    final zoom = _hasWideZoom && _wide ? _minZoom : 1.0;
+    return 'lens ${_cameraIndex + 1}/${_cameras.length} ${zoom.toStringAsFixed(1)}×';
   }
 
   void _onImage(CameraImage image) {
@@ -125,14 +195,13 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final camera = _camera;
-    if (camera == null) return;
     if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
+      if (camera == null) return;
       _recorder?.pause();
       WakelockPlus.disable();
-      _camera = null;
+      setState(() => _camera = null);
       camera.dispose();
-      setState(() {});
-    } else if (state == AppLifecycleState.resumed && _model != null) {
+    } else if (state == AppLifecycleState.resumed && camera == null && _model != null) {
       _startCamera();
     }
   }
@@ -154,12 +223,22 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
     final log = _log;
     if (log != null) {
       log.frame(d, used, clock);
+      final input = d.input;
+      if (_savingImages && input != null) _images?.add(input, clock);
       return;
     }
     _opening ??= () async {
       final dir = await getExternalStorageDirectory() ?? await getApplicationDocumentsDirectory();
       final stamp = DateTime.now().toIso8601String().replaceAll(':', '-').split('.').first;
-      final opened = await GameLog.create('${dir.path}/logs/game-$stamp.bin');
+      final path = '${dir.path}/logs/game-$stamp';
+      final opened = await GameLog.create('$path.bin');
+      if (_savingImages) {
+        try {
+          _images = await ImageLog.create('$path.images');
+        } catch (e) {
+          if (mounted) setState(() => _error = 'Images are not being saved: $e');
+        }
+      }
       _log = opened;
       return opened;
     }();
@@ -171,21 +250,46 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
     final log = _log ?? await opening;
     _log = null;
     if (log == null) return null;
+    final images = _images;
+    _images = null;
     await log.close();
-    return '${log.path} (${log.frames} reads)';
+    await images?.close();
+    final saved = images == null
+        ? ''
+        : ', ${images.written} images'
+            '${images.dropped > 0 ? ', ${images.dropped} dropped' : ''}'
+            '${images.error != null ? ', stopped by ${images.error}' : ''}';
+    return '${log.path} (${log.frames} reads$saved)';
   }
 
   void _toggleDetection() {
     setState(() {
       _showDetection = !_showDetection;
-      _model?.keepInput = _showDetection;
+      _model?.keepInput = _showDetection || _savingImages;
       if (!_showDetection) _detection = null;
     });
   }
 
+  // Images go with a game's log from its first read, so the choice is made before the game starts
+  void _toggleImages() {
+    setState(() {
+      _savingImages = !_savingImages;
+      if (_savingImages) _logging = true;
+      _model?.keepInput = _showDetection || _savingImages;
+    });
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(_savingImages
+            ? 'Test game: the images the model reads are saved on this phone'
+            : 'Images are no longer saved')));
+  }
+
   Future<void> _toggleLogging() async {
     final wasLogging = _logging;
-    setState(() => _logging = !_logging);
+    setState(() {
+      _logging = !_logging;
+      if (!_logging) _savingImages = false;
+      _model?.keepInput = _showDetection || _savingImages;
+    });
     if (wasLogging) {
       final saved = await _closeLog();
       if (saved != null && mounted) {
@@ -226,6 +330,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
     if (board.history.isEmpty) return;
     board.undo();
     r.setGame(moves: board.moves);
+    _log?.game(board.moves, _lastClock);
     setState(() => _game = r.game);
   }
 
@@ -249,6 +354,17 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
           onPressed: _toggleDetection,
           icon: Icon(_showDetection ? Icons.visibility : Icons.visibility_outlined),
           tooltip: 'Show what the model reads',
+        ),
+        IconButton(
+          onPressed: recording || _camera == null || (_cameras.length < 2 && !_hasWideZoom) ? null : _nextLens,
+          icon: const Icon(Icons.cameraswitch_outlined),
+          tooltip: 'Next lens',
+        ),
+        IconButton(
+          onPressed: _opening != null ? null : _toggleImages,
+          icon: Icon(_savingImages ? Icons.photo_library : Icons.photo_library_outlined,
+              color: _savingImages ? Colors.redAccent : null),
+          tooltip: 'Save the images of a test game',
         ),
         IconButton(
           onPressed: _toggleLogging,
@@ -319,10 +435,12 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
       child: Text(
         [
           if (_frameSize != null) '${_frameSize!.width.toInt()}×${_frameSize!.height.toInt()}',
+          if (_cameras.isNotEmpty) _lensName,
           _fps == null ? 'paused' : '${_fps!.toStringAsFixed(1)} fps',
           'read ${_avg(_workerMs).toStringAsFixed(0)} ms (convert ${_avg(_convertMs).toStringAsFixed(0)})',
           'tracker ${_avg(_trackerMs).toStringAsFixed(1)} ms',
           'histories $_histories',
+          'turned ${90 * (_recorder?.turns ?? 0)}°',
           if (looking) 'looking for the board…',
           if (_error != null) _error!,
         ].join(' · '),
