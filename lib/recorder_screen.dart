@@ -13,6 +13,7 @@ import 'board_overlay.dart';
 import 'detection_view.dart';
 
 const _modelAsset = 'assets/models/chesscam.tflite';
+const _alertChannel = MethodChannel('chess_analyzer/alert');
 
 /// Points the back camera at a board and records the game.
 class RecorderScreen extends StatefulWidget {
@@ -63,6 +64,12 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
   List<int>? _setUpWrong;
   ExtraTurn? _extraTurn;
 
+  // Vibrates and beeps, for a player who isn't looking at the phone
+  static void _alert() {
+    HapticFeedback.vibrate();
+    unawaited(_alertChannel.invokeMethod<void>('play').catchError((Object e) => debugPrint('Alert sound: $e')));
+  }
+
   @override
   void initState() {
     super.initState();
@@ -84,7 +91,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
         watchTurns: true,
         onWaiting: (wrong) => setState(() => _setUpWrong = wrong),
         onExtraTurn: (extra) {
-          if (extra != null) HapticFeedback.vibrate();
+          if (extra != null) _alert();
           setState(() => _extraTurn = extra);
         },
         onUpdate: (g) {
@@ -390,7 +397,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
           if (recording) ?_notice(),
           Expanded(child: _preview()),
           _debugStrip(),
-          if (_showDetection) DetectionStatus(detection: _detection, used: _detectionUsed, game: _game),
+          if (_showDetection) DetectionStatus(detection: _detection, used: _detectionUsed, game: _game, waiting: _setUpWrong != null),
           _movesPanel(),
           Padding(
             padding: const EdgeInsets.all(8),

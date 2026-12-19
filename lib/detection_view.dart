@@ -11,9 +11,12 @@ import 'board_overlay.dart';
 class DetectionStatus extends StatefulWidget {
   final Detection? detection;
   final bool used;
+
+  /// Whether the game hasn't begun, as the pieces aren't set up.
+  final bool waiting;
   final Game? game;
 
-  const DetectionStatus({super.key, required this.detection, required this.used, required this.game});
+  const DetectionStatus({super.key, required this.detection, required this.used, required this.game, this.waiting = false});
 
   @override
   State<DetectionStatus> createState() => _DetectionStatusState();
@@ -73,7 +76,12 @@ class _DetectionStatusState extends State<DetectionStatus> {
           const SizedBox(width: 8),
           Expanded(
             child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisAlignment: MainAxisAlignment.center, children: [
-              Text(widget.used ? 'Read used for moves' : 'Read NOT used (board fit not good enough)',
+              Text(
+                  widget.used
+                      ? 'Read used for moves'
+                      : widget.waiting
+                          ? 'Waiting for the start position'
+                          : 'Read NOT used (board fit not good enough)',
                   style: small?.copyWith(color: widget.used ? Colors.greenAccent : Colors.orangeAccent)),
               Text('$mismatches squares differ from the game (red)',
                   style: small?.copyWith(color: mismatches > 0 ? Colors.redAccent : null)),
