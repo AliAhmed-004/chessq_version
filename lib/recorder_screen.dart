@@ -75,6 +75,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
         detector: model,
         // The phone may stand at any side of the board
         upright: true,
+        corrections: true,
         onUpdate: (g) {
           _log?.game(g.moves, _lastClock);
           setState(() => _game = g);
