@@ -89,6 +89,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
         corrections: true,
         waitForStart: true,
         watchTurns: true,
+        tolerant: true,
         onWaiting: (wrong) => setState(() => _setUpWrong = wrong),
         onExtraTurn: (extra) {
           if (extra != null) _alert();
