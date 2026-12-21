@@ -89,11 +89,17 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
         corrections: true,
         waitForStart: true,
         watchTurns: true,
+        watchTakeBacks: true,
         tolerant: true,
         onWaiting: (wrong) => setState(() => _setUpWrong = wrong),
         onExtraTurn: (extra) {
           if (extra != null) _alert();
           setState(() => _extraTurn = extra);
+        },
+        onTakeBack: (g) {
+          final last = g.moves.split(' ').where((w) => w.isNotEmpty).toList();
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(
+              content: Text(last.isEmpty ? 'Moves taken back: back to the start' : 'Moves taken back: back to after ${last.reversed.take(2).toList().reversed.join(' ')}')));
         },
         onUpdate: (g) {
           _log?.game(g.moves, _lastClock);
