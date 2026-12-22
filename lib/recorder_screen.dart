@@ -1,6 +1,5 @@
 import 'dart:async';
 
-import 'package:camera/camera.dart';
 import 'package:chesscam_recorder/chesscam_recorder.dart';
 import 'package:dartchess/dartchess.dart' show Side, Square;
 import 'package:flutter/material.dart';
@@ -11,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'board_overlay.dart';
 import 'detection_view.dart';
+import 'lens_camera.dart';
 
 const _modelAsset = 'assets/models/chesscam.tflite';
 const _alertChannel = MethodChannel('chess_analyzer/alert');
@@ -24,7 +24,9 @@ class RecorderScreen extends StatefulWidget {
 }
 
 class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObserver {
-  CameraController? _camera;
+  LensCamera? _camera;
+  // Whether the lens is open and showing
+  bool _cameraOn = false;
   ChessModel? _model;
   ChessRecorder? _recorder;
   String _status = 'Loading the model…';
@@ -40,12 +42,8 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
   // --dart-define=TEST_GAMES=true
   bool _savingImages = const bool.fromEnvironment('TEST_GAMES');
   ImageLog? _images;
-  // The back cameras, the one in use, and whether it is zoomed out to its widest (a phone may offer its ultra-wide
-  // lens as zoom below 1x, as a camera of its own, or not at all)
-  List<CameraDescription> _cameras = const [];
-  int _cameraIndex = 0;
-  bool _wide = true;
-  double _minZoom = 1;
+  // The back lens in use, an index into _camera.lenses (widest first, so the ultra-wide when there is one)
+  int _lensIndex = 0;
   bool _startingCamera = false;
   double _lastClock = 0;
   Game? _game;
@@ -58,7 +56,6 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
   final List<double> _trackerMs = [];
   final List<double> _convertMs = [];
   int _histories = 0;
-  int _rotation = 90;
   final Stopwatch _clock = Stopwatch()..start();
   // The squares not yet set up for a new game, and a move made out of turn, while there are any
   List<int>? _setUpWrong;
@@ -138,83 +135,70 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
     if (list.length > 20) list.removeAt(0);
   }
 
-  bool get _hasWideZoom => _minZoom < 0.95;
-
   Future<void> _startCamera() async {
     if (_startingCamera) return;
     _startingCamera = true;
-    CameraController? camera;
     try {
-      if (_cameras.isEmpty) {
-        final all = await availableCameras();
-        final backs = all.where((c) => c.lensDirection == CameraLensDirection.back).toList();
-        _cameras = backs.isEmpty ? all : backs;
-      }
-      final description = _cameras[_cameraIndex];
-      camera = CameraController(description, ResolutionPreset.high,
-          enableAudio: false, imageFormatGroup: ImageFormatGroup.yuv420);
-      await camera.initialize();
-      _minZoom = await camera.getMinZoomLevel();
-      if (_hasWideZoom) await camera.setZoomLevel(_wide ? _minZoom : 1);
-      _rotation = uprightRotation(description, DeviceOrientation.portraitUp);
-      await camera.startImageStream(_onImage);
-      if (!mounted) {
-        await camera.dispose();
-        return;
-      }
+      final camera = _camera ??= await LensCamera.start();
+      final lens = camera.lenses[_lensIndex % camera.lenses.length];
+      await camera.open(lens, _onFrame, () => _clock.elapsedMicroseconds / 1000,
+          (message) => mounted ? setState(() => _error = message) : null);
+      if (!mounted) return;
+      final size = camera.size!;
+      final turned = camera.rotation == 90 || camera.rotation == 270;
       setState(() {
-        _camera = camera;
+        _cameraOn = true;
+        _frameSize = turned ? Size(size.height, size.width) : size;
         _status = 'Point the camera at the board, with all four corners in view, then press Start.';
       });
     } catch (e) {
-      await camera?.dispose();
       if (mounted) setState(() => _status = 'The camera failed to start: $e');
     } finally {
       _startingCamera = false;
     }
   }
 
-  // Goes on to the next lens: from a camera's widest zoom to 1x, then to the next back camera. Only while paused, as
-  // the board has to be found again.
+  // Goes on to the next lens, widest first. Only while paused, as the board has to be found again.
   Future<void> _nextLens() async {
     final camera = _camera;
-    if (camera == null || _startingCamera) return;
+    if (camera == null || !_cameraOn || _startingCamera) return;
     // The board moves in the frame, so it is looked for afresh
     _recorder?.setRoi(null);
-    if (_hasWideZoom && _wide) {
-      setState(() {
-        _wide = false;
-        _corners = null;
-        _detection = null;
-      });
-      await camera.setZoomLevel(1);
-      return;
-    }
     setState(() {
-      _wide = true;
-      _cameraIndex = (_cameraIndex + 1) % _cameras.length;
-      _camera = null;
+      _lensIndex = (_lensIndex + 1) % camera.lenses.length;
+      _cameraOn = false;
       _corners = null;
       _detection = null;
       _frameSize = null;
-      _status = 'Switching the camera…';
+      _status = 'Switching the lens…';
     });
-    await camera.dispose();
     await _startCamera();
   }
 
   String get _lensName {
-    final zoom = _hasWideZoom && _wide ? _minZoom : 1.0;
-    return 'lens ${_cameraIndex + 1}/${_cameras.length} ${zoom.toStringAsFixed(1)}×';
+    final camera = _camera;
+    if (camera == null) return '';
+    return 'lens ${camera.lens?.label ?? '?'}${camera.lens?.canFocus == false ? ' fixed focus' : ''} (${_lensIndex % camera.lenses.length + 1}/${camera.lenses.length})';
   }
 
-  void _onImage(CameraImage image) {
+  // Tap to focus: the board stays put, so focus is then held there
+  Future<void> _focus(double x, double y) async {
+    final camera = _camera;
+    if (camera == null || !_cameraOn) return;
+    final focused = await camera.focus(x, y);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+          duration: const Duration(seconds: 2),
+          content: Text(focused
+              ? 'Focusing there, then holding focus'
+              : 'This lens has fixed focus. If the board is blurry, move the phone a little farther away.')));
+  }
+
+  void _onFrame(CameraFrame frame) {
     final recorder = _recorder;
-    if (recorder == null) return;
-    final frame = cameraFrameFromImage(image, _rotation, _clock.elapsedMicroseconds / 1000);
-    if (_frameSize == null) {
-      setState(() => _frameSize = Size(frame.uprightWidth.toDouble(), frame.uprightHeight.toDouble()));
-    }
+    if (recorder == null || !_cameraOn) return;
     recorder.addFrame(frame);
   }
 
@@ -222,13 +206,15 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final camera = _camera;
     if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
-      if (camera == null) return;
+      if (camera == null || !_cameraOn) return;
       _recorder?.pause();
       WakelockPlus.disable();
-      setState(() => _camera = null);
-      camera.dispose();
-    } else if (state == AppLifecycleState.resumed && camera == null && _model != null) {
-      _startCamera();
+      setState(() => _cameraOn = false);
+      camera.pause();
+    } else if (state == AppLifecycleState.resumed && camera != null && !_cameraOn && !_startingCamera) {
+      camera.resume().then((_) {
+        if (mounted) setState(() => _cameraOn = true);
+      });
     }
   }
 
@@ -237,7 +223,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
     _closeLog();
     WidgetsBinding.instance.removeObserver(this);
     WakelockPlus.disable();
-    _camera?.dispose();
+    _camera?.close();
     _recorder?.dispose();
     _model?.close();
     super.dispose();
@@ -382,7 +368,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
           tooltip: 'Show what the model reads',
         ),
         IconButton(
-          onPressed: recording || _camera == null || (_cameras.length < 2 && !_hasWideZoom) ? null : _nextLens,
+          onPressed: recording || !_cameraOn || (_camera?.lenses.length ?? 0) < 2 ? null : _nextLens,
           icon: const Icon(Icons.cameraswitch_outlined),
           tooltip: 'Next lens',
         ),
@@ -411,7 +397,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
             child: Row(children: [
               Expanded(
                 child: FilledButton.icon(
-                  onPressed: _camera == null ? null : _toggle,
+                  onPressed: _cameraOn ? _toggle : null,
                   icon: Icon(recording ? Icons.pause : Icons.fiber_manual_record),
                   label: Text(recording ? 'Pause' : 'Start'),
                 ),
@@ -455,14 +441,19 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
   Widget _preview() {
     final camera = _camera;
     final frame = _frameSize;
-    if (camera == null || !camera.value.isInitialized || frame == null) {
+    if (camera == null || !_cameraOn || frame == null) {
       return Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(_status, textAlign: TextAlign.center)));
     }
     return Center(
       child: AspectRatio(
         aspectRatio: frame.width / frame.height,
         child: Stack(fit: StackFit.expand, children: [
-          CameraPreview(camera),
+          LayoutBuilder(
+            builder: (context, box) => GestureDetector(
+              onTapUp: (d) => _focus(d.localPosition.dx / box.maxWidth, d.localPosition.dy / box.maxHeight),
+              child: Texture(textureId: camera.textureId),
+            ),
+          ),
           CustomPaint(
             painter: BoardOverlay(
               frameSize: frame,
@@ -487,7 +478,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
       child: Text(
         [
           if (_frameSize != null) '${_frameSize!.width.toInt()}×${_frameSize!.height.toInt()}',
-          if (_cameras.isNotEmpty) _lensName,
+          if (_camera != null) _lensName,
           _fps == null ? 'paused' : '${_fps!.toStringAsFixed(1)} fps',
           'read ${_avg(_workerMs).toStringAsFixed(0)} ms (convert ${_avg(_convertMs).toStringAsFixed(0)})',
           'tracker ${_avg(_trackerMs).toStringAsFixed(1)} ms',
