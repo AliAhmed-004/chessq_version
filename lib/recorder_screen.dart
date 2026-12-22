@@ -38,9 +38,9 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
   bool _logging = true;
   GameLog? _log;
   Future<GameLog?>? _opening;
-  // Debug: also save the images the model reads, for test games. On from the start in builds made with
-  // --dart-define=TEST_GAMES=true
-  bool _savingImages = const bool.fromEnvironment('TEST_GAMES');
+  // Debug: also save the images the model reads, so any game can be checked afterwards. On from the start while
+  // accuracy work goes on; builds made with --dart-define=TEST_GAMES=false start with it off
+  bool _savingImages = const bool.fromEnvironment('TEST_GAMES', defaultValue: true);
   ImageLog? _images;
   // The back lens in use, an index into _camera.lenses (widest first, so the ultra-wide when there is one)
   int _lensIndex = 0;
