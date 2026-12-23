@@ -39,6 +39,8 @@ dependencies:
     path: ../chesscam_recorder
   path_provider: ^2.1.6
   dartchess: ^0.15.0
+  flutter_onnxruntime: ^1.10.0
+  image: ^4.13.1
 
 dev_dependencies:
   flutter_test:
@@ -50,6 +52,8 @@ dev_dependencies:
   # package. See that file for information about deactivating specific lint
   # rules and activating additional ones.
   flutter_lints: ^6.0.0
+  integration_test:
+    sdk: flutter
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec

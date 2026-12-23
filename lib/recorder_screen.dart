@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:chesscam_recorder/chesscam_recorder.dart';
 import 'package:dartchess/dartchess.dart' show Side, Square;
@@ -6,14 +7,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
-import 'package:path_provider/path_provider.dart';
-
 import 'board_overlay.dart';
 import 'detection_view.dart';
 import 'lens_camera.dart';
+import 'move_images.dart';
+import 'platform.dart';
+import 'read_game_screen.dart';
 
 const _modelAsset = 'assets/models/chesscam.tflite';
-const _alertChannel = MethodChannel('chess_analyzer/alert');
 
 /// Points the back camera at a board and records the game.
 class RecorderScreen extends StatefulWidget {
@@ -38,10 +39,12 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
   bool _logging = true;
   GameLog? _log;
   Future<GameLog?>? _opening;
-  // Debug: also save the images the model reads, so any game can be checked afterwards. On from the start while
-  // accuracy work goes on; builds made with --dart-define=TEST_GAMES=false start with it off
-  bool _savingImages = const bool.fromEnvironment('TEST_GAMES', defaultValue: true);
+  // Debug: also save every image the model reads. Off here, as this app keeps one image for each recorded move
+  bool _savingImages = const bool.fromEnvironment('TEST_GAMES', defaultValue: false);
   ImageLog? _images;
+  // One image for each recorded move, read by ChessQ when the game is finished
+  MoveImages? _moveImages;
+  CameraFrame? _lastFrame;
   // The back lens in use, an index into _camera.lenses (widest first, so the ultra-wide when there is one)
   int _lensIndex = 0;
   bool _startingCamera = false;
@@ -64,7 +67,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
   // Vibrates and beeps, for a player who isn't looking at the phone
   static void _alert() {
     HapticFeedback.vibrate();
-    unawaited(_alertChannel.invokeMethod<void>('play').catchError((Object e) => debugPrint('Alert sound: $e')));
+    unawaited(playAlert());
   }
 
   @override
@@ -100,6 +103,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
         },
         onUpdate: (g) {
           _log?.game(g.moves, _lastClock);
+          _takeMoveImage(g);
           setState(() => _game = g);
         },
         onDetect: (d, used, clock) {
@@ -199,11 +203,14 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
   void _onFrame(CameraFrame frame) {
     final recorder = _recorder;
     if (recorder == null || !_cameraOn) return;
+    _lastFrame = frame;
     recorder.addFrame(frame);
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // On a computer another window in front is no reason to stop recording
+    if (Platform.isLinux) return;
     final camera = _camera;
     if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
       if (camera == null || !_cameraOn) return;
@@ -224,9 +231,37 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
     WidgetsBinding.instance.removeObserver(this);
     WakelockPlus.disable();
     _camera?.close();
+    // Stopping reports the rate once more, which this screen can no longer show
+    _recorder?.onFps = null;
     _recorder?.dispose();
     _model?.close();
     super.dispose();
+  }
+
+  void _takeMoveImage(Game game) {
+    final frame = _lastFrame, recorder = _recorder;
+    final roi = recorder?.currentRoi;
+    if (frame == null || recorder == null || roi == null) return;
+    (_moveImages ??= MoveImages(DateTime.now())).take(frame, roi, recorder.turns, game.moves);
+  }
+
+  // Ends the game: ChessQ reads the images of its moves and works out the PGN
+  Future<void> _finish() async {
+    final images = _moveImages;
+    final recorder = _recorder;
+    if (images == null || recorder == null) return;
+    if (recorder.recording) _toggle();
+    // The camera is not needed meanwhile, and the phone is slow enough
+    final camera = _camera;
+    final wasOn = _cameraOn;
+    setState(() => _cameraOn = false);
+    await camera?.pause();
+    if (!mounted) return;
+    await Navigator.of(context).push(MaterialPageRoute<void>(
+        builder: (_) => ReadGameScreen(images: images, recorded: recorder.game.moves)));
+    if (!mounted || !wasOn) return;
+    await camera?.resume();
+    if (mounted) setState(() => _cameraOn = true);
   }
 
   // Writes the read to this game's log, opening it on the first read
@@ -240,7 +275,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
       return;
     }
     _opening ??= () async {
-      final dir = await getExternalStorageDirectory() ?? await getApplicationDocumentsDirectory();
+      final dir = await gamesFolder();
       final stamp = DateTime.now().toIso8601String().replaceAll(':', '-').split('.').first;
       final path = '${dir.path}/logs/game-$stamp';
       final opened = await GameLog.create('$path.bin');
@@ -331,6 +366,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Log saved: $saved')));
       }
     });
+    _moveImages = null;
     _recorder?.reset();
     setState(() => _game = _recorder?.game);
   }
@@ -406,6 +442,8 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
               OutlinedButton(onPressed: _undo, child: const Text('Undo')),
               const SizedBox(width: 8),
               OutlinedButton(onPressed: _newGame, child: const Text('New game')),
+              const SizedBox(width: 8),
+              OutlinedButton(onPressed: _moveImages == null ? null : _finish, child: const Text('Finish')),
             ]),
           ),
         ]),
@@ -451,7 +489,7 @@ class _RecorderScreenState extends State<RecorderScreen> with WidgetsBindingObse
           LayoutBuilder(
             builder: (context, box) => GestureDetector(
               onTapUp: (d) => _focus(d.localPosition.dx / box.maxWidth, d.localPosition.dy / box.maxHeight),
-              child: Texture(textureId: camera.textureId),
+              child: camera.preview(),
             ),
           ),
           CustomPaint(

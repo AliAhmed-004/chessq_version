@@ -53,3 +53,6 @@ app.*.map.json
 # Recordings of test games: images may show people
 *.images
 /logs/
+
+# The ChessQ model is downloaded by tool/fetch_chessq.sh (PolyForm Noncommercial licence), not committed
+/assets/models/*.onnx
